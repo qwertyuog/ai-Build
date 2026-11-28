@@ -703,15 +703,59 @@ jobs:
           [[ -n "$KSU_CUSTOM_TAG" ]] && echo "自定义版本标识: $KSU_CUSTOM_TAG" || echo "自定义版本标识: 未启用"
           [[ -n "$MANUAL_HASH" ]] && echo "手动指定 hash: $MANUAL_HASH" || echo "手动指定 hash: 未启用"
 
-          curl -LSs "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/${KSU_MANAGER_BRANCH}/kernel/setup.sh" | bash -s "$KSU_BUILTIN_BRANCH"
+          # 下载并执行官方 setup 脚本；下载失败时明确终止，避免管道隐藏错误
+          SETUP_SCRIPT="$RUNNER_TEMP/sukisu_setup.sh"
+          curl -fL --retry 3 --retry-all-errors --retry-delay 3 --connect-timeout 20 --max-time 180 \
+            "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/${KSU_MANAGER_BRANCH}/kernel/setup.sh" \
+            -o "$SETUP_SCRIPT"
+          bash "$SETUP_SCRIPT" "$KSU_BUILTIN_BRANCH"
+
           if [ -d common/drivers ]; then
             DRV=common/drivers
           else
             DRV=drivers
           fi
+          if [ ! -e "$DRV/kernelsu" ]; then
+            echo "::error::未找到 $DRV/kernelsu，SukiSU Nova setup.sh 未能正确安装 KernelSU。"
+            exit 11
+          fi
           KSU_DIR=$(dirname "$(realpath "$DRV/kernelsu")")
           echo "KSU_DIR=$KSU_DIR" >> "$GITHUB_ENV"
           cd "$KSU_DIR"
+
+          # setup.sh 对分支 checkout 失败时可能静默回退默认分支。
+          # 这里独立验证远端分支，并显式 fetch/checkout，禁止误用默认分支。
+          if ! git remote get-url origin >/dev/null 2>&1; then
+            echo "::error::KernelSU 仓库缺少 origin remote，无法验证指定分支。"
+            exit 12
+          fi
+          echo "检查 SukiSU 远端分支: $KSU_BUILTIN_BRANCH"
+          if ! git ls-remote --exit-code --heads origin "refs/heads/$KSU_BUILTIN_BRANCH"; then
+            echo "::error::远端 origin 不存在分支 '$KSU_BUILTIN_BRANCH'。以下为远端可用分支（最多 80 条）："
+            git ls-remote --heads origin | sed -n '1,80p'
+            exit 13
+          fi
+
+          FETCH_OK=false
+          for attempt in 1 2 3; do
+            echo "获取分支尝试 $attempt/3"
+            if git fetch --no-tags --prune origin "+refs/heads/$KSU_BUILTIN_BRANCH:refs/remotes/origin/$KSU_BUILTIN_BRANCH"; then
+              FETCH_OK=true
+              break
+            fi
+            sleep $((attempt * 3))
+          done
+          if [ "$FETCH_OK" != "true" ]; then
+            echo "::error::远端分支存在，但连续 3 次 fetch 失败；请检查 Runner 到 origin 的网络或远端服务状态。"
+            exit 14
+          fi
+          git checkout -B "$KSU_BUILTIN_BRANCH" "refs/remotes/origin/$KSU_BUILTIN_BRANCH"
+          ACTUAL_BRANCH=$(git branch --show-current)
+          if [ "$ACTUAL_BRANCH" != "$KSU_BUILTIN_BRANCH" ]; then
+            echo "::error::分支校验失败：期望 $KSU_BUILTIN_BRANCH，实际 $ACTUAL_BRANCH"
+            exit 15
+          fi
+          echo "已确认使用分支: $ACTUAL_BRANCH ($(git rev-parse --short HEAD))"
 
           # 如果指定了手动 hash，就切换到该提交
           if [[ -n "$MANUAL_HASH" ]]; then
@@ -764,7 +808,9 @@ jobs:
           echo "KSUVER=$KSU_VERSION" >> $GITHUB_ENV
 
           echo "::group::最终 Makefile 中版本信息及部分调试结果预览"
-          grep -nE '^(REPO_OWNER|REPO_NAME|REPO_BRANCH|KSU_VERSION_API|KSU_VERSION_FULL|VERSION_TAG|GIT_BIN|CURL_BIN)' kernel/Makefile
+          if ! grep -nE '^(REPO_OWNER|REPO_NAME|REPO_BRANCH|KSU_VERSION_API|KSU_VERSION_FULL|VERSION_TAG|GIT_BIN|CURL_BIN)' kernel/Makefile; then
+            echo "::warning::Makefile 中没有可预览的可选版本字段；跳过诊断输出，不影响后续构建。"
+          fi
           echo "::endgroup::"
 
       - name: Apply Patches SukiSU Nova
